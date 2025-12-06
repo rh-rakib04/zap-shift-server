@@ -68,6 +68,7 @@ async function run() {
     const ridersCollection = db.collection("riders");
     const parcelsCollection = db.collection("parcels");
     const paymentsCollection = db.collection("payments");
+    const trackingIdCollection = db.collection("trackings");
 
     // admin verify middleware
     const verifyAdmin = async (req, res, next) => {
@@ -79,6 +80,19 @@ async function run() {
       }
 
       next();
+    };
+
+    // trackings APIs-----------------------
+
+    const logTracking = async (trackingId, status) => {
+      const log = {
+        trackingId,
+        status,
+        details: status.split("-").join(" "),
+        createdAt: new Date(),
+      };
+      const result = await trackingIdCollection.insertOne(log);
+      return result;
     };
 
     // users APIs---------------------
@@ -153,6 +167,24 @@ async function run() {
       res.send(result);
     });
 
+    app.get("/parcels/rider", async (req, res) => {
+      const { riderEmail, deliveryStatus } = req.query;
+      const query = {};
+      if (riderEmail) {
+        query.riderEmail = riderEmail;
+      }
+      if (deliveryStatus !== "parcel-delivered") {
+        query.deliveryStatus = {
+          $nin: ["parcel-delivered"],
+        };
+      } else {
+        query.deliveryStatus = deliveryStatus;
+      }
+      const cursor = parcelsCollection.find(query);
+      const result = await cursor.toArray();
+      res.send(result);
+    });
+
     app.get("/parcels/:id", async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
@@ -160,10 +192,33 @@ async function run() {
       res.send(result);
     });
 
+    app.get("/parcels/delivery-status/stats", async (req, res) => {
+      const pipeline = [
+        {
+          $group: {
+            _id: "$deliveryStatus",
+            count: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            status: "$_id",
+            count: 1,
+          },
+        },
+      ];
+      const result = await parcelsCollection.aggregate(pipeline).toArray();
+      res.send(result);
+    });
+
     app.post("/parcels", async (req, res) => {
       const parcel = req.body;
+      const trackingId = generateTrackingId();
       // parcel data
       parcel.createdAt = new Date();
+      parcel.trackingId = trackingId;
+
+      logTracking(trackingId, "parcel_created");
       const result = await parcelsCollection.insertOne(parcel);
       res.send(result);
     });
@@ -176,15 +231,15 @@ async function run() {
     });
 
     app.patch("/parcels/:id", async (req, res) => {
-      const { riderId, riderName, riderEmail } = req.body;
+      const { riderId, riderName, riderEmail, trackingId } = req.body;
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
       const update = {
         $set: {
-          riderId,
-          riderName,
-          riderEmail,
-          deliveryStatus: "out-for-delivery",
+          riderId: riderId,
+          riderName: riderName,
+          riderEmail: riderEmail,
+          deliveryStatus: "assigned-rider",
         },
       };
       const result = await parcelsCollection.updateOne(query, update);
@@ -196,7 +251,38 @@ async function run() {
         },
       };
       await ridersCollection.updateOne(riderQuery, riderUpdate);
+      logTracking(trackingId, "assigned-rider");
       res.send(result);
+    });
+
+    app.patch("/parcels/:id/status", async (req, res) => {
+      const { deliveryStatus, riderId, trackingId } = req.body;
+      const query = { _id: new ObjectId(req.params.id) };
+      const update = {
+        $set: {
+          deliveryStatus: deliveryStatus,
+        },
+      };
+
+      // 1. Update parcel status
+      await parcelsCollection.updateOne(query, update);
+
+      // 2. Log tracking update (very important)
+      await logTracking(trackingId, deliveryStatus);
+
+      // 3. If delivered, update rider status
+      if (deliveryStatus === "parcel-delivered") {
+        const riderQuery = { _id: new ObjectId(riderId) };
+        const riderUpdate = {
+          $set: {
+            workStatus: "available",
+          },
+        };
+        await ridersCollection.updateOne(riderQuery, riderUpdate);
+      }
+
+      // 4. Send only ONE response at end
+      res.send({ success: true });
     });
 
     // payment related APIs---------------------
@@ -223,6 +309,7 @@ async function run() {
         metadata: {
           parcelId: paymentInfo.parcelId,
           parcelName: paymentInfo.parcelName,
+          trackingId: paymentInfo.trackingId,
         },
         success_url: `${process.env.SITE_DOMAIN}/dashboard/payment-success?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${process.env.SITE_DOMAIN}/dashboard/payment-cancelled`,
@@ -232,59 +319,86 @@ async function run() {
     });
 
     app.patch("/payment-success", async (req, res) => {
-      const session = await stripe.checkout.sessions.retrieve(
-        req.query.session_id
-      );
-      const transactionId = session.payment_intent;
-      // check if payment already exists
-      const paymentExist = await paymentsCollection.findOne({ transactionId });
-      if (paymentExist) {
-        return res.send({
-          message: "already exist",
-          trackingId: paymentExist.trackingId,
+      try {
+        const session = await stripe.checkout.sessions.retrieve(
+          req.query.session_id
+        );
+
+        const transactionId = session.payment_intent;
+
+        // CHECK IF PAYMENT ALREADY RECORDED
+        const paymentExist = await paymentsCollection.findOne({
           transactionId,
-          amount: paymentExist.amount,
         });
-      }
-      const amountBDT = session.amount_total / 100;
-      const trackingId = generateTrackingId();
-      if (session.payment_status === "paid") {
-        const id = session.metadata.parcelId;
-        const query = { _id: new ObjectId(id) };
-        const update = {
-          $set: {
-            paymentStatus: "paid",
-            deliveryStatus: "pending-pickup",
-            trackingId: trackingId,
-            amount: amountBDT,
-          },
-        };
-        const result = await parcelsCollection.updateOne(query, update);
-        const payment = {
-          amount: amountBDT,
-          currency: session.currency,
-          customerEmail: session.customer_email,
-          parcelId: session.metadata.parcelId,
-          trackingId: trackingId,
-          parcelName: session.metadata.parcelName,
-          transactionId: session.payment_intent,
-          paymentStatus: session.payment_status,
-          paidAt: new Date(),
-        };
+
+        if (paymentExist) {
+          return res.send({
+            success: true,
+            message: "already exist",
+            trackingId: paymentExist.trackingId,
+            transactionId,
+            amount: paymentExist.amount,
+          });
+        }
+
+        const amountBDT = session.amount_total / 100;
+        const trackingId = session.metadata.trackingId;
+
+        // PROCESS PAYMENT ONLY IF PAID
         if (session.payment_status === "paid") {
+          const parcelId = session.metadata.parcelId;
+
+          // Update parcel info
+          const result = await parcelsCollection.updateOne(
+            { _id: new ObjectId(parcelId) },
+            {
+              $set: {
+                paymentStatus: "paid",
+                deliveryStatus: "pending-pickup",
+                amount: amountBDT,
+              },
+            }
+          );
+
+          // Prepare payment info
+          const payment = {
+            amount: amountBDT,
+            currency: session.currency,
+            customerEmail: session.customer_email,
+            parcelId: parcelId,
+            trackingId: trackingId,
+            parcelName: session.metadata.parcelName,
+            transactionId: transactionId,
+            paymentStatus: session.payment_status,
+            paidAt: new Date(),
+          };
+
+          // Insert payment in DB
           const resultPayment = await paymentsCollection.insertOne(payment);
+
+          // Log parcel tracking movement
+          await logTracking(trackingId, "pending-pickup");
+
           return res.send({
             success: true,
             modifyParcel: result,
-            trackingId: trackingId,
+            trackingId,
             amount: amountBDT,
             parcelName: session.metadata.parcelName,
-            transactionId: session.payment_intent,
+            transactionId,
             paymentInfo: resultPayment,
           });
         }
+
+        // If not paid
+        return res.send({ success: false });
+      } catch (error) {
+        console.error("Payment success error:", error);
+        return res.status(500).send({
+          success: false,
+          message: "Server error processing payment",
+        });
       }
-      res.send({ success: false });
     });
 
     app.get("/payments", verifyToken, async (req, res) => {
@@ -323,6 +437,21 @@ async function run() {
       res.send(result);
     });
 
+    app.get("/riders/delivery-per-day", async (req, res) => {
+      const email = req.query.email;
+
+      const pipeline = [
+        {
+          $match: {
+            riderEmail: email,
+            deliveryStatus: "parcel-delivered",
+          },
+        },
+      ];
+      const result = await parcelsCollection.aggregate(pipeline).toArray();
+      res.send(result);
+    });
+
     app.post("/riders", async (req, res) => {
       const rider = req.body;
       rider.status = "pending";
@@ -354,11 +483,19 @@ async function run() {
       res.send(result);
     });
 
+    // trackings APIs----------------------
+
+    app.get("/trackings/:trackingId/logs", async (req, res) => {
+      const trackingId = req.params.trackingId;
+      const query = { trackingId };
+      const result = await trackingIdCollection.find(query).toArray();
+      res.send(result);
+    });
     // Send a ping to confirm a successful connection
-    await client.db("admin").command({ ping: 1 });
-    console.log(
-      "Pinged your deployment. You successfully connected to MongoDB!"
-    );
+    // await client.db("admin").command({ ping: 1 });
+    // console.log(
+    //   "Pinged your deployment. You successfully connected to MongoDB!"
+    // );
   } finally {
     // Ensures that the client will close when you finish/error
     // await client.close();
